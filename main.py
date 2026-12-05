@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import builtins
+import re
 import collections
 import datetime
 import tempfile
@@ -27,7 +29,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 
 APP_NAME = "cgtool"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 PROC_NET_DEV_HEADER_LINES = 2
 SIOCGIFADDR = 0x8915
@@ -251,7 +253,7 @@ def format_duration(seconds: float) -> str:
 
 
 def json_dump(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+    builtins.print(json.dumps(data, indent=None if _json_lines else 2, ensure_ascii=True), flush=True)
 
 
 def read_text(path: Path) -> Optional[str]:
@@ -291,7 +293,7 @@ def safe_username(uid: int) -> str:
 
 def clear_screen() -> None:
     if sys.stdout.isatty():
-        print("\033[2J\033[H", end="")
+        builtins.print("\033[2J\033[H", end="")
 
 
 def sleep_interruptible(seconds: float) -> None:
@@ -851,31 +853,9 @@ def iter_disk(
             return
 
         for child in children:
-            if not follow_symlinks:
-                try:
-                    if child.is_symlink():
-                        child_stat = child.lstat()
-
-                        yield DiskEntry(
-                            path=str(child),
-                            kind="link",
-                            size=child_stat.st_size,
-                            mode=stat.filemode(
-                                child_stat.st_mode
-                            ),
-                            uid=child_stat.st_uid,
-                            gid=child_stat.st_gid,
-                            mtime=child_stat.st_mtime,
-                            inode=child_stat.st_ino,
-                        )
-                        continue
-                except OSError:
-                    continue
-
-            yield from walk(
-                child,
-                depth + 1,
-            )
+            if _stop_requested:
+                return
+            yield from walk(child, depth + 1)
 
     yield from walk(path, 0)
 
@@ -981,7 +961,7 @@ def analyze_file(
     nulls = 0
 
     with path.open("rb") as handle:
-        while True:
+        while not _stop_requested:
             chunk = handle.read(chunk_size)
 
             if not chunk:
@@ -1000,6 +980,8 @@ def analyze_file(
 
             nulls += chunk.count(0)
 
+    if _stop_requested:
+        raise ValueError("analysis interrupted")
     return EntropyReport(
         path=str(path),
         size=total,
@@ -1456,7 +1438,7 @@ def decode_ipv4(hex_address: str) -> str:
 
         return socket.inet_ntop(
             socket.AF_INET,
-            packed[::-1],
+            packed[::-1] if sys.byteorder == "little" else packed,
         )
     except (ValueError, OSError):
         return "?"
@@ -1470,7 +1452,7 @@ def decode_ipv6(hex_address: str) -> str:
             return "?"
 
         words = struct.unpack(
-            "<IIII",
+            "=IIII",
             packed,
         )
         network = struct.pack(
@@ -1819,7 +1801,7 @@ def cmd_net(
                 "elapsed": elapsed,
                 "interfaces": rows,
             }
-            json_dump(payload)
+            print(json.dumps(payload, ensure_ascii=True)) if args.watch else json_dump(payload)
         else:
             print_net_table(rows)
 
@@ -2014,9 +1996,9 @@ def cmd_entropy(
         )
         return 1
 
-    if args.chunk_size <= 0:
+    if not 0 < args.chunk_size <= 64 * 1024 * 1024:
         print(
-            "chunk size must be positive",
+            "chunk size must be between 1 and 67108864",
             file=sys.stderr,
         )
         return 1
@@ -2321,11 +2303,17 @@ def process_forensics(pid: int) -> Dict[str, Any]:
         fd_count = len(os.listdir(base / "fd"))
     except OSError:
         pass
+    policy = os.sched_getscheduler(pid)
+    priority = os.sched_getparam(pid).sched_priority
+    final = parse_proc_pid(pid)
+    if snap is None or final is None or snap.starttime_ticks != final.starttime_ticks:
+        raise ValueError("process identity changed or unavailable")
     return {"timestamp": time.time(), "pid": pid,
             "snapshot": asdict(snap) if snap else None,
             "status": status, "io": {k: numeric_value(v) for k, v in io.items()},
-            "scheduling": {"policy": read_text(base / "sched"),
-                           "priority": status.get("Cpus_allowed_list"),
+            "scheduling": {"policy": policy,
+                           "priority": priority,
+                           "cpu_affinity": status.get("Cpus_allowed_list"),
                            "scheduler_statistics": sched},
             "cgroups": cgroups_raw.splitlines() if cgroups_raw else [],
             "namespaces": ns, "open_file_descriptors": fd_count,
@@ -2393,7 +2381,7 @@ def network_forensics() -> Dict[str, Any]:
 
 def snapshot_all() -> Dict[str, Any]:
     return {"schema": "cgtool.snapshot.v1", "version": APP_VERSION,
-            "timestamp": time.time(), "system": asdict(collect_system()),
+            "timestamp": time.time(), "boot_id": read_text(Path("/proc/sys/kernel/random/boot_id")), "system": asdict(collect_system()),
             "pressure": read_psi(), "vmstat": read_vmstat(),
             "network": network_forensics(), "inodes": inode_forensics(),
             "mounts": [asdict(x) for x in collect_mounts()]}
@@ -2419,6 +2407,13 @@ def load_snapshot(path: Path) -> Dict[str, Any]:
         data = json.load(handle)
     if not isinstance(data, dict) or data.get("schema") != "cgtool.snapshot.v1":
         raise ValueError("unsupported snapshot schema")
+    if not isinstance(data.get("timestamp"), (int, float)) or not math.isfinite(data["timestamp"]):
+        raise ValueError("invalid snapshot timestamp")
+    for key in ("system", "pressure", "vmstat", "network", "inodes"):
+        if not isinstance(data.get(key), dict):
+            raise ValueError("invalid snapshot section: " + key)
+    if not isinstance(data.get("mounts"), list) or not isinstance(data["system"].get("hostname"), str):
+        raise ValueError("invalid snapshot mounts or hostname")
     return data
 
 
@@ -2427,6 +2422,15 @@ def diff_numbers(before: Any, after: Any, path: str = "") -> List[Dict[str, Any]
     if isinstance(before, dict) and isinstance(after, dict):
         for key in sorted(before.keys() & after.keys()):
             changes.extend(diff_numbers(before[key], after[key], f"{path}.{key}" if path else key))
+    elif isinstance(before, list) and isinstance(after, list):
+        identity = next((k for k in ("iface", "target", "mount", "name") if all(isinstance(x, dict) and k in x for x in before + after)), None)
+        if identity:
+            left = {str(x[identity]): x for x in before}
+            right = {str(x[identity]): x for x in after}
+            changes.extend(diff_numbers(left, right, path))
+        else:
+            for i, (x, y) in enumerate(zip(before, after)):
+                changes.extend(diff_numbers(x, y, f"{path}[{i}]"))
     elif isinstance(before, (int, float)) and not isinstance(before, bool) and isinstance(after, (int, float)) and not isinstance(after, bool):
         if before != after:
             changes.append({"metric": path, "before": before, "after": after,
@@ -2438,11 +2442,17 @@ def compare_snapshots(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
     duration = b["timestamp"] - a["timestamp"]
     if duration <= 0:
         raise ValueError("snapshot timestamps must be increasing")
+    if a["system"]["hostname"] != b["system"]["hostname"]:
+        raise ValueError("snapshots belong to different hosts")
+    reboot = bool(a.get("boot_id") and b.get("boot_id") and a["boot_id"] != b["boot_id"])
     changes = diff_numbers(a, b)
     for row in changes:
-        row["rate_per_second"] = row["delta"] / duration
+        metric = row["metric"]
+        counter = metric.startswith("network.interfaces.") and metric.rsplit(".", 1)[-1] in {"rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errs", "tx_errs", "rx_drop", "tx_drop"} or metric.startswith("pressure.") and metric.endswith(".total")
+        row["counter_reset"] = bool(counter and (reboot or row["delta"] < 0))
+        row["rate_per_second"] = None if row["counter_reset"] else row["delta"] / duration
     return {"schema": "cgtool.diff.v1", "duration_seconds": duration,
-            "from": a["timestamp"], "to": b["timestamp"], "changes": changes}
+            "from": a["timestamp"], "to": b["timestamp"], "reboot_detected": reboot, "changes": changes}
 
 
 def health_findings(snapshot: Dict[str, Any], thresholds: argparse.Namespace) -> List[Dict[str, Any]]:
@@ -2462,17 +2472,19 @@ def health_findings(snapshot: Dict[str, Any], thresholds: argparse.Namespace) ->
     for resource in ("cpu", "memory", "io"):
         full = psi.get(resource, {}).get("full", {}).get("avg10")
         some = psi.get(resource, {}).get("some", {}).get("avg10")
-        value = full if full is not None else some
-        if value is not None and value >= thresholds.psi_avg10:
-            add("warning", "pressure", resource + ".avg10", value, thresholds.psi_avg10,
-                "Sustained recent resource contention")
+        for category, value in (("some", some), ("full", full)):
+            if resource == "cpu" and category == "full":
+                continue
+            if value is not None and value >= thresholds.psi_avg10:
+                add("warning", "pressure", resource + "." + category + ".avg10", value, thresholds.psi_avg10,
+                    "Sustained recent resource contention")
     for fs in snapshot.get("inodes", {}).get("filesystems", []):
         value = fs.get("inodes_used_pct")
         if value is not None and value >= thresholds.inode_pct:
             add("critical", "filesystem", fs["mount"] + ".inodes_used_pct", value,
                 thresholds.inode_pct, "Filesystem inode exhaustion risk")
     for mount in snapshot.get("mounts", []):
-        if mount.get("fstype") in {"proc", "sysfs", "tmpfs", "devtmpfs", "cgroup2", "devpts", "overlay"}:
+        if mount.get("fstype") in {"proc", "sysfs", "tmpfs", "devtmpfs", "cgroup2", "devpts"}:
             continue
         value = mount.get("used_pct")
         if value is not None and value >= thresholds.disk_pct:
@@ -2573,7 +2585,7 @@ def cmd_watch_health(args: argparse.Namespace) -> int:
         if args.output_dir:
             filename = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S")
             save_snapshot(Path(args.output_dir) / f"{filename}-{time.time_ns()}.json", snap)
-        print_nested_report(result, args.json)
+        print(json.dumps(result, ensure_ascii=True)) if args.json else print_nested_report(result, False)
         cycles += 1
         if args.count and cycles >= args.count:
             break
@@ -2955,6 +2967,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     register_forensics_commands(subparsers)
+    register_extended(subparsers)
     return parser
 
 
@@ -2966,6 +2979,15 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    global _json_lines
+    _json_lines = bool(getattr(args, "watch", False) and getattr(args, "json", False))
+    for key in ("memory_pct", "disk_pct", "inode_pct", "psi_avg10"):
+        value = getattr(args, key, 0)
+        if not math.isfinite(value) or not 0 <= value <= 100:
+            parser.error(key + " must be between 0 and 100")
+    for key in ("limit", "slab_limit"):
+        if getattr(args, key, 0) < 0:
+            parser.error(key + " must be nonnegative")
     if args.debug:
         logger.setLevel(logging.DEBUG)
 
@@ -2986,6 +3008,199 @@ def main(
         return 1
     except KeyboardInterrupt:
         return 130
+
+
+_json_lines = False
+
+
+def print(*values: Any, **kwargs: Any) -> None:
+    def clean(value: Any) -> str:
+        return ''.join(c if c.isprintable() or c in '\n' else f'\\x{ord(c):02x}' for c in str(value))
+    builtins.print(*(clean(v) for v in values), **kwargs)
+
+
+def cpu_sample() -> Dict[str, List[int]]:
+    result = {}
+    for line in (read_text(Path('/proc/stat')) or '').splitlines():
+        parts = line.split()
+        if parts and re.fullmatch(r'cpu\d*', parts[0]):
+            result[parts[0]] = [int(x) for x in parts[1:9]]
+    return result
+
+
+def cpu_delta(a: Dict[str, List[int]], b: Dict[str, List[int]]) -> Dict[str, Any]:
+    result = {}
+    for name in b.keys() & a.keys():
+        d = [y-x for x,y in zip(a[name], b[name])]
+        total = sum(d)
+        if len(d) < 8 or min(d) < 0 or total <= 0:
+            continue
+        result[name] = {'busy_pct': round(100*(total-d[3]-d[4])/total, 2), 'iowait_pct': round(100*d[4]/total,2), 'steal_pct': round(100*d[7]/total,2)}
+        if name != 'cpu':
+            result[name]['frequency_khz'] = read_int(Path('/sys/devices/system/cpu') / name / 'cpufreq/scaling_cur_freq')
+    return dict(sorted(result.items()))
+
+
+def thermal_data() -> Dict[str, Any]:
+    sensors = []
+    for p in sorted(Path('/sys/class/hwmon').glob('hwmon*')):
+        for t in sorted(p.glob('temp*_input')):
+            value = read_int(t)
+            if value is not None:
+                prefix = t.name.removesuffix('_input')
+                sensors.append({'device': read_text(p/'name'), 'label': read_text(p/(prefix+'_label')) or prefix, 'celsius': value/1000, 'critical_celsius': (v/1000 if (v := read_int(p/(prefix+'_crit'))) is not None else None)})
+    for p in sorted(Path('/sys/class/thermal').glob('thermal_zone*')):
+        value = read_int(p/'temp')
+        if value is not None:
+            sensors.append({'device': p.name, 'label': read_text(p/'type'), 'celsius': value/1000})
+    return {'sensors': sensors, 'available': bool(sensors)}
+
+
+def cgroup_data(limit: int) -> Dict[str, Any]:
+    root = Path('/sys/fs/cgroup')
+    rows = []
+    if not (root/'cgroup.controllers').exists():
+        return {'version': None, 'groups': rows}
+    for directory, dirs, _ in os.walk(root, followlinks=False):
+        dirs.sort()
+        p = Path(directory)
+        row = {'path': '/' + str(p.relative_to(root)).removeprefix('.'), 'memory_current': read_int(p/'memory.current'), 'memory_max': read_text(p/'memory.max'), 'cpu_max': read_text(p/'cpu.max'), 'pids_current': read_int(p/'pids.current'), 'cpu_stat': read_key_values(p/'cpu.stat', ' '), 'memory_events': read_key_values(p/'memory.events', ' ')}
+        rows.append(row)
+        if _stop_requested or (limit and len(rows) >= limit):
+            break
+    return {'version': 2, 'groups': rows, 'limit': limit}
+
+
+def block_sample() -> Dict[str, List[int]]:
+    result = {}
+    for line in (read_text(Path('/proc/diskstats')) or '').splitlines():
+        p = line.split()
+        if len(p) >= 14:
+            result[p[2]] = [int(x) for x in p[3:14]]
+    return result
+
+
+def block_delta(a: Dict[str, List[int]], b: Dict[str, List[int]], elapsed: float) -> Dict[str, Any]:
+    result = {}
+    for name in sorted(a.keys() & b.keys()):
+        d = [y-x for x,y in zip(a[name], b[name])]
+        if elapsed <= 0 or any(d[i]<0 for i in (0,2,3,4,6,7,9,10)):
+            continue
+        ops = d[0]+d[4]
+        result[name] = {'read_bytes_s': d[2]*512/elapsed, 'write_bytes_s': d[6]*512/elapsed, 'read_iops': d[0]/elapsed, 'write_iops': d[4]/elapsed, 'read_write_await_ms': (d[3]+d[7])/ops if ops else None, 'busy_pct': d[9]/elapsed/10, 'inflight': b[name][8]}
+    return result
+
+
+def security_data() -> Dict[str, Any]:
+    paths = ['kernel/randomize_va_space','kernel/kptr_restrict','kernel/dmesg_restrict','kernel/yama/ptrace_scope','kernel/unprivileged_bpf_disabled','fs/protected_symlinks','fs/protected_hardlinks']
+    status = read_key_values(Path('/proc/self/status'))
+    return {'selinux_enforce': read_int(Path('/sys/fs/selinux/enforce')), 'lockdown': read_text(Path('/sys/kernel/security/lockdown')), 'sysctl': {k: read_text(Path('/proc/sys')/k) for k in paths}, 'self_security': {k: status.get(k) for k in ('CapEff','CapBnd','NoNewPrivs','Seccomp')}}
+
+
+def namespace_data(limit: int) -> Dict[str, Any]:
+    groups = collections.defaultdict(list)
+    scanned = 0
+    for p in Path('/proc').iterdir():
+        if not p.name.isdigit():
+            continue
+        if limit and scanned >= limit or _stop_requested:
+            break
+        scanned += 1
+        try:
+            for n in (p/'ns').iterdir():
+                try:
+                    groups[os.readlink(n)].append(int(p.name))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return {'scanned': scanned, 'namespaces': dict(groups)}
+
+
+def extended_data(args: argparse.Namespace) -> Dict[str, Any]:
+    command = args.command
+    if command in ('cpu','block','dashboard'):
+        a = cpu_sample() if command != 'block' else block_sample()
+        start = time.monotonic()
+        sleep_interruptible(args.interval)
+        if command == 'block':
+            b = block_sample()
+            return {'devices': block_delta(a,b,time.monotonic()-start)}
+        cpu = cpu_delta(a,cpu_sample())
+        if command == 'cpu':
+            return {'cpu': cpu}
+        return {'cpu': cpu.get('cpu', {}), 'system': asdict(collect_system()), 'pressure': read_psi(), 'thermal': thermal_data()}
+    if command == 'thermal':
+        return thermal_data()
+    if command == 'cgroups':
+        return cgroup_data(args.limit)
+    if command == 'security':
+        return security_data()
+    if command == 'namespaces':
+        return namespace_data(args.limit)
+    if command == 'interrupts':
+        return {'interrupts': read_text(Path('/proc/interrupts')), 'softirqs': read_text(Path('/proc/softirqs'))}
+    if command == 'kernel':
+        return {'release': platform.release(), 'tainted': read_int(Path('/proc/sys/kernel/tainted')), 'modules': (read_text(Path('/proc/modules')) or '').splitlines(), 'command_line': read_text(Path('/proc/cmdline'))}
+    if command == 'virt':
+        return {'hypervisor_type': read_text(Path('/sys/hypervisor/type')), 'dmi_vendor': read_text(Path('/sys/class/dmi/id/sys_vendor')), 'dmi_product': read_text(Path('/sys/class/dmi/id/product_name')), 'container_marker': Path('/run/.containerenv').exists() or Path('/.dockerenv').exists(), 'self_cgroup': read_text(Path('/proc/self/cgroup'))}
+    return {'interfaces': {p: os.access(p,os.R_OK) for p in ('/proc/stat','/proc/pressure/cpu','/proc/slabinfo','/proc/diskstats','/sys/fs/cgroup/cgroup.controllers','/sys/fs/selinux/enforce')}, 'uid': os.geteuid(), 'thermal': thermal_data()}
+
+
+def dashboard_render(data: Dict[str, Any]) -> None:
+    system = data['system']
+    color = sys.stdout.isatty() and 'NO_COLOR' not in os.environ
+    def line(label: str, value: float) -> None:
+        n = max(0,min(36,round(value*36/100)))
+        bar = '█'*n+'░'*(36-n)
+        if color:
+            bar = '\033[38;2;105;196;180m'+bar+'\033[0m'
+        builtins.print(f'{label:12} {bar} {value:6.1f}%')
+    print('CGTOOL / LINUX FORENSIC OBSERVATORY', APP_VERSION)
+    print(system['hostname'], system['distribution'], system['kernel'])
+    line('CPU',data['cpu'].get('busy_pct',0))
+    line('MEMORY',100*system['mem_used']/max(1,system['mem_total']))
+    for name, value in data['pressure'].items():
+        if 'avg10' in value.get('some',{}):
+            line('PSI '+name,value['some']['avg10'])
+    print('Processes:',system['processes'],' | Load:',system['load_1m'])
+    for sensor in data['thermal']['sensors'][:6]:
+        print(sensor['label'],f"{sensor['celsius']:.1f} C")
+
+
+def cmd_extended(args: argparse.Namespace) -> int:
+    if not validate_positive_interval(args.interval) or not validate_count(args.count) or not validate_limit(args.limit):
+        return 1
+    cycles = 0
+    while not _stop_requested:
+        data = extended_data(args)
+        if _stop_requested:
+            break
+        if args.json:
+            builtins.print(json.dumps(data,ensure_ascii=True,indent=None if args.watch else 2),flush=True)
+        elif args.command == 'dashboard':
+            if args.watch:
+                clear_screen()
+            dashboard_render(data)
+        else:
+            print_nested_report(data,False)
+        cycles += 1
+        if not args.watch or args.count and cycles >= args.count:
+            break
+        if args.command not in ('cpu','block','dashboard'):
+            sleep_interruptible(args.interval)
+    return 0
+
+
+def register_extended(subparsers: Any) -> None:
+    for name in ('cpu','thermal','cgroups','block','security','namespaces','interrupts','kernel','virt','dashboard','doctor'):
+        p = subparsers.add_parser(name,help='inspect '+name)
+        p.add_argument('--json',action='store_true')
+        p.add_argument('--watch',action='store_true')
+        p.add_argument('--interval',type=float,default=2)
+        p.add_argument('--count',type=int,default=0)
+        p.add_argument('--limit',type=int,default=100)
+        p.set_defaults(func=cmd_extended,command=name)
 
 
 if __name__ == "__main__":
